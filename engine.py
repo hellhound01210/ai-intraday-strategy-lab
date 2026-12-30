@@ -8,9 +8,8 @@ OOS_START = "2024-07-01"
 
 BASE_COST_BPS = 15.3      # NSE MIS statutory + realistic slippage
 STRESS_COST_BPS = 25.0    # Stress test cost
-HARD_STOP_PCT = 0.015     # 1.5% catastrophic protective stop
 MAX_TRADES_PER_DAY = 2
-CAPITAL_PER_TRADE = 0.20  # 20% notional per slot (max 5x unlevered split)
+CAPITAL_PER_TRADE = 0.20  # 20% notional per slot
 
 KILL_GATES = {
     "min_net_pf": 1.15,
@@ -83,22 +82,38 @@ def load_universe(data_dir: str, max_symbols: int = 200) -> dict[str, pd.DataFra
     return universe
 
 
-def _simulate_symbol(df: pd.DataFrame, signals: np.ndarray) -> list[tuple[pd.Timestamp, float]]:
-    """Returns list of (exit_date, gross_return) with next-bar open fills and 15:15 square-off."""
+def _compute_atr(df: pd.DataFrame, period: int = 14) -> np.ndarray:
+    high = df["high"].values
+    low = df["low"].values
+    close = df["close"].values
+    prev_close = np.roll(close, 1)
+    prev_close[0] = close[0]
+    tr = np.maximum(high - low, np.maximum(np.abs(high - prev_close), np.abs(low - prev_close)))
+    return pd.Series(tr).rolling(period, min_periods=5).mean().bfill().values
+
+
+def _simulate_symbol(
+    df: pd.DataFrame, signals: np.ndarray, sl_atr: float = 1.5, tp_atr: float = 3.0
+) -> list[tuple[pd.Timestamp, float, int]]:
+    """Entry-trigger simulator with ATR SL/TP, pessimistic SL-first ordering, and 15:15 square-off."""
     n = len(df)
-    if n < 10:
+    if n < 20:
         return []
 
     opens = df["open"].values
     highs = df["high"].values
     lows = df["low"].values
     closes = df["close"].values
+    atr = _compute_atr(df, 14)
     dates = df.index.normalize().values
     minutes = (df.index.hour * 60 + df.index.minute).values
 
     trades = []
     pos = 0
     entry_price = 0.0
+    sl_price = 0.0
+    tp_price = 0.0
+    entry_bar = 0
     cur_day = dates[0]
     day_trades = 0
 
@@ -107,16 +122,30 @@ def _simulate_symbol(df: pd.DataFrame, signals: np.ndarray) -> list[tuple[pd.Tim
             cur_day = dates[i]
             day_trades = 0
 
-        # Check intrabar catastrophic stop on current bar i
+        # Check intrabar SL/TP (pessimistic: SL checked before TP)
         if pos != 0:
-            if pos == 1 and lows[i] <= entry_price * (1.0 - HARD_STOP_PCT):
-                trades.append((dates[i], -HARD_STOP_PCT))
-                pos = 0
-                continue
-            elif pos == -1 and highs[i] >= entry_price * (1.0 + HARD_STOP_PCT):
-                trades.append((dates[i], -HARD_STOP_PCT))
-                pos = 0
-                continue
+            if pos == 1:
+                if lows[i] <= sl_price:
+                    exit_px = min(opens[i], sl_price)
+                    trades.append((dates[i], float((exit_px - entry_price) / entry_price), i - entry_bar + 1))
+                    pos = 0
+                    continue
+                if highs[i] >= tp_price:
+                    exit_px = max(opens[i], tp_price)
+                    trades.append((dates[i], float((exit_px - entry_price) / entry_price), i - entry_bar + 1))
+                    pos = 0
+                    continue
+            else:
+                if highs[i] >= sl_price:
+                    exit_px = max(opens[i], sl_price)
+                    trades.append((dates[i], float((entry_price - exit_px) / entry_price), i - entry_bar + 1))
+                    pos = 0
+                    continue
+                if lows[i] <= tp_price:
+                    exit_px = min(opens[i], tp_price)
+                    trades.append((dates[i], float((entry_price - exit_px) / entry_price), i - entry_bar + 1))
+                    pos = 0
+                    continue
 
         next_same_day = dates[i + 1] == dates[i]
         is_eod_bar = (minutes[i] >= 15 * 60 + 15) or (not next_same_day)
@@ -124,39 +153,43 @@ def _simulate_symbol(df: pd.DataFrame, signals: np.ndarray) -> list[tuple[pd.Tim
         # Mandatory 15:15 IST square-off
         if pos != 0 and is_eod_bar:
             gross = (closes[i] - entry_price) / entry_price * pos
-            trades.append((dates[i], float(gross)))
+            trades.append((dates[i], float(gross), i - entry_bar + 1))
             pos = 0
             continue
 
         sig = int(signals[i])
         next_min = minutes[i + 1]
 
-        # Exit on signal drop/flip at next bar open
-        if pos != 0 and sig != pos and next_same_day:
+        # Exit only on explicit opposite signal (not when sig == 0)
+        if pos != 0 and sig == -pos and next_same_day:
             gross = (opens[i + 1] - entry_price) / entry_price * pos
-            trades.append((dates[i + 1], float(gross)))
+            trades.append((dates[i + 1], float(gross), i - entry_bar + 1))
             pos = 0
 
         # Entry at next bar open (09:20 to 14:45 IST)
         if pos == 0 and sig in (-1, 1) and next_same_day:
             if (9 * 60 + 20) <= next_min <= (14 * 60 + 45) and day_trades < MAX_TRADES_PER_DAY:
                 entry_price = opens[i + 1]
-                if entry_price > 0:
+                cur_atr = atr[i]
+                if entry_price > 0 and cur_atr > 0:
                     pos = sig
+                    entry_bar = i + 1
+                    sl_price = entry_price - pos * sl_atr * cur_atr
+                    tp_price = entry_price + pos * tp_atr * cur_atr
                     day_trades += 1
 
     return trades
 
 
-def _compute_stats(trades: list[tuple[pd.Timestamp, float]], years: float) -> dict:
+def _compute_stats(trades: list[tuple[pd.Timestamp, float, int]], years: float) -> dict:
     if not trades:
         return {
-            "total_trades": 0, "trades_per_year": 0.0,
+            "total_trades": 0, "trades_per_year": 0.0, "avg_hold_bars": 0.0,
             "net_pf": 0.0, "stress_pf": 0.0,
             "max_dd_pct": 100.0, "folds_passed": 0, "net_return_pct": 0.0,
         }
 
-    tdf = pd.DataFrame(trades, columns=["date", "gross"]).sort_values("date")
+    tdf = pd.DataFrame(trades, columns=["date", "gross", "hold_bars"]).sort_values("date")
     tdf["net"] = tdf["gross"] - (BASE_COST_BPS / 10000.0)
     tdf["stress"] = tdf["gross"] - (STRESS_COST_BPS / 10000.0)
 
@@ -167,11 +200,9 @@ def _compute_stats(trades: list[tuple[pd.Timestamp, float]], years: float) -> di
             return 9.99 if wins > 0 else 0.0
         return float(wins / losses)
 
-    # 5 chronological walk-forward folds
     chunks = np.array_split(tdf["net"].values, 5)
     folds_passed = sum(1 for c in chunks if len(c) > 0 and _pf(pd.Series(c)) > 1.0)
 
-    # Equity curve & MaxDD (20% notional per trade)
     daily_ret = tdf.groupby("date")["net"].sum() * CAPITAL_PER_TRADE
     equity = (1.0 + daily_ret).cumprod()
     peak = equity.cummax()
@@ -180,6 +211,7 @@ def _compute_stats(trades: list[tuple[pd.Timestamp, float]], years: float) -> di
     return {
         "total_trades": int(len(tdf)),
         "trades_per_year": round(len(tdf) / max(years, 0.25), 1),
+        "avg_hold_bars": round(float(tdf["hold_bars"].mean()), 1),
         "net_pf": round(_pf(tdf["net"]), 3),
         "stress_pf": round(_pf(tdf["stress"]), 3),
         "max_dd_pct": round(abs(float(dd)) * 100.0, 2),
@@ -188,18 +220,23 @@ def _compute_stats(trades: list[tuple[pd.Timestamp, float]], years: float) -> di
     }
 
 
-def evaluate_strategy(signal_fn, universe: dict[str, pd.DataFrame], split: str = "discovery") -> dict:
+def evaluate_strategy(
+    signal_fn,
+    universe: dict[str, pd.DataFrame],
+    split: str = "discovery",
+    sl_atr: float = 1.5,
+    tp_atr: float = 3.0,
+) -> dict:
+    sl_atr = float(np.clip(sl_atr, 1.0, 3.0))
+    tp_atr = float(np.clip(tp_atr, 1.5, 6.0))
+
     all_trades = []
     for sym, full_df in universe.items():
-        if split == "discovery":
-            df = full_df.loc[DISCOVERY_START:DISCOVERY_END]
-        else:
-            df = full_df.loc[OOS_START:]
+        df = full_df.loc[DISCOVERY_START:DISCOVERY_END] if split == "discovery" else full_df.loc[OOS_START:]
         if len(df) < 500:
             continue
-
         sig = pd.Series(signal_fn(df.copy()), index=df.index).fillna(0).astype(np.int8).values
-        all_trades.extend(_simulate_symbol(df, sig))
+        all_trades.extend(_simulate_symbol(df, sig, sl_atr=sl_atr, tp_atr=tp_atr))
 
     years = 3.5 if split == "discovery" else 1.5
     stats = _compute_stats(all_trades, years)
