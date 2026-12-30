@@ -13,8 +13,9 @@ Rules:
 6. Return valid JSON with keys: `name` (snake_case), `family`, `hypothesis`, `param_count` (int), `code` (string)."""
 
 
-def propose_strategy(focus_text: str, graveyard: list[dict], model: str = "gemini-2.5-flash") -> dict:
+def propose_strategy(focus_text: str, graveyard: list[dict], model: str | None = None) -> dict:
     api_key = os.environ["GEMINI_API_KEY"]
+    model_name = model or os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
     client = genai.Client(api_key=api_key)
 
     recent_failures = [
@@ -36,7 +37,7 @@ def propose_strategy(focus_text: str, graveyard: list[dict], model: str = "gemin
     )
 
     resp = client.models.generate_content(
-        model=model,
+        model=model_name,
         contents=user_prompt,
         config=types.GenerateContentConfig(
             system_instruction=SYSTEM_PROMPT,
