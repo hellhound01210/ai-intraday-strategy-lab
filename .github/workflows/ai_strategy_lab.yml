@@ -1,0 +1,54 @@
+name: AI Intraday Strategy Lab
+
+on:
+  schedule:
+    - cron: "0 18 * * *"   # Daily 11:30 PM IST
+  workflow_dispatch:
+    inputs:
+      ideas:
+        description: "Number of AI strategies to generate and test"
+        required: false
+        default: "5"
+
+permissions:
+  contents: write
+
+jobs:
+  discover:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Download NIFTY 200 5m Parquet Cache
+        run: |
+          mkdir -p /tmp/nse_data
+          curl -fL "https://github.com/hellhound01210/algo-paper-trader/releases/download/nifty200-5m-cache/nifty200_5m_bundle.tar.gz" -o /tmp/nifty200_5m.tar.gz
+          tar -xzf /tmp/nifty200_5m.tar.gz -C /tmp/nse_data
+          rm -f /tmp/nifty200_5m.tar.gz
+
+      - name: Run AI Strategy Lab
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_ID: ${{ secrets.TELEGRAM_ID }}
+        run: |
+          IDEAS="${{ github.event.inputs.ideas || '5' }}"
+          python run_lab.py --data-dir /tmp/nse_data --ideas "$IDEAS"
+
+      - name: Commit graveyard & survivors
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add graveyard.json survivors/ || true
+          git diff --staged --quiet || git commit -m "chore: update AI lab graveyard & survivors"
+          git push
