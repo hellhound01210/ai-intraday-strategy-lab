@@ -1,0 +1,6 @@
+Explore objective NSE intraday price-action and market-structure setups on 5-minute NIFTY 200 equities:
+- Failed PDH/PDL breakouts (liquidity sweeps) with rejection wicks
+- Opening Range (15m/30m) pullbacks confirmed by time-of-day relative volume (TOD-RVOL)
+- Volatility compression (inside bars / narrow range) followed by directional expansion aligned with NIFTYBEES
+- Objective fractal swing support/resistance retests with tight invalidation
+Avoid high-frequency scalping, simple RSI/MACD crossovers, and >3 free parameters.
