@@ -53,12 +53,17 @@ def main():
 
         name = str(proposal.get("name", f"idea_{idx}")).strip()
         code = proposal.get("code", "")
+        sl_atr = float(proposal.get("sl_atr", 1.5))
+        tp_atr = float(proposal.get("tp_atr", 3.0))
+
         entry = {
             "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "name": name,
             "family": proposal.get("family", "unknown"),
             "hypothesis": proposal.get("hypothesis", ""),
             "param_count": proposal.get("param_count", 0),
+            "sl_atr": sl_atr,
+            "tp_atr": tp_atr,
         }
 
         try:
@@ -68,22 +73,24 @@ def main():
                 entry["status"] = "REJECTED_GUARD"
                 entry["status_reason"] = la_msg
                 graveyard.append(entry)
+                GRAVEYARD_PATH.write_text(json.dumps(graveyard, indent=2))
                 run_summary.append(f"X {name}: {la_msg}")
                 continue
 
-            disc = evaluate_strategy(fn, universe, split="discovery")
+            disc = evaluate_strategy(fn, universe, split="discovery", sl_atr=sl_atr, tp_atr=tp_atr)
             entry["discovery"] = disc
 
             if disc["passed"]:
-                # Single-shot evaluation on sealed OOS vault
-                oos = evaluate_strategy(fn, universe, split="oos")
+                oos = evaluate_strategy(fn, universe, split="oos", sl_atr=sl_atr, tp_atr=tp_atr)
                 entry["oos"] = oos
                 entry["status"] = "SURVIVOR"
                 entry["status_reason"] = "PASSED_ALL_DISCOVERY_GATES"
                 SURVIVORS_DIR.mkdir(exist_ok=True)
                 header = (
                     f"# Name: {name}\n# Hypothesis: {entry['hypothesis']}\n"
-                    f"# Discovery: {disc}\n# Sealed OOS: {oos}\n\nimport numpy as np\nimport pandas as pd\n\n"
+                    f"# SL_ATR: {sl_atr} | TP_ATR: {tp_atr}\n"
+                    f"# Discovery: {disc}\n# Sealed OOS: {oos}\n\n"
+                    "import numpy as np\nimport pandas as pd\n\n"
                 )
                 (SURVIVORS_DIR / f"{name}.py").write_text(header + code + "\n")
                 survivors_found.append(entry)
@@ -94,7 +101,8 @@ def main():
                 entry["status"] = "FAILED_GATES"
                 entry["status_reason"] = "; ".join(disc["fail_reasons"])
                 run_summary.append(
-                    f"- {name}: PF {disc['net_pf']}, Stress {disc['stress_pf']}, Folds {disc['folds_passed']}/5"
+                    f"- {name}: PF {disc['net_pf']}, Stress {disc['stress_pf']}, "
+                    f"Hold {disc['avg_hold_bars']}b, T/yr {disc['trades_per_year']}, Folds {disc['folds_passed']}/5"
                 )
         except Exception as e:
             entry["status"] = "RUNTIME_ERROR"
