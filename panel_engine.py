@@ -10,6 +10,8 @@ BASE_ONEWAY_BPS = 20.0    # 40 bps round-trip NSE CNC + slippage
 STRESS_ONEWAY_BPS = 30.0  # 60 bps round-trip stress test
 LIQUID_DAILY_YIELD = 0.06 / 252.0
 MAX_SINGLE_WEIGHT = 0.25
+TARGET_PORT_VOL = 0.18    # 18% annualized volatility target
+MIN_EXPOSURE_FLOOR = 0.25
 
 KILL_GATES = {
     "min_net_sharpe": 1.35,
@@ -165,6 +167,7 @@ def _simulate_offset(
     n_days, n_syms = scores.shape
     w_cur = np.zeros(n_syms, dtype=np.float64)
     net_rets, stress_rets, bench_rets, turnovers, invested = [], [], [], [], []
+    all_hist_rets = []
 
     for t in range(n_days - 2):
         should_reb = ((t - offset) % rebalance_days == 0)
@@ -179,14 +182,30 @@ def _simulate_offset(
                     np.isfinite(sc) & (sc > 0.0) & np.isfinite(v) & (v > 0.05) & np.isfinite(exec_px[t + 1])
                 )[0]
                 if len(eligible) > 0:
-                    order = eligible[np.argsort(sc[eligible])[::-1][:top_k]]
-                    inv_v = 1.0 / v[order]
-                    w = inv_v / np.sum(inv_v)
-                    w = np.minimum(w, MAX_SINGLE_WEIGHT)
-                    scale = min(1.0, len(order) / float(top_k))
-                    if np.sum(w) > 1e-12:
-                        w = w * (scale / np.sum(w))
-                    w_new[order] = w
+                    ranked = eligible[np.argsort(sc[eligible])[::-1]]
+                    # Hold-2K Hysteresis: keep existing positions still inside Top 2*K
+                    top_2k = set(ranked[: top_k * 2].tolist())
+                    held = [j for j in np.where(w_cur > 1e-6)[0].tolist() if j in top_2k]
+                    adds = [j for j in ranked.tolist() if j not in held][: max(0, top_k - len(held))]
+                    selected = np.array(held + adds, dtype=np.int64)
+
+                    if len(selected) > 0:
+                        inv_v = 1.0 / v[selected]
+                        w = inv_v / np.sum(inv_v)
+                        w = np.minimum(w, MAX_SINGLE_WEIGHT)
+
+                        # Causal 18% Portfolio Volatility Target
+                        if len(all_hist_rets) >= 15:
+                            p_vol = float(np.std(all_hist_rets[-20:])) * np.sqrt(252.0)
+                            vol_scale = float(np.clip(TARGET_PORT_VOL / max(p_vol, 0.05), MIN_EXPOSURE_FLOOR, 1.0))
+                        else:
+                            vol_scale = 1.0
+
+                        slot_scale = min(1.0, len(selected) / float(top_k))
+                        target_gross = slot_scale * vol_scale
+                        if np.sum(w) > 1e-12:
+                            w = w * (target_gross / np.sum(w))
+                        w_new[selected] = w
 
             oneway_to = float(np.sum(np.abs(w_new - w_cur))) * 0.5
             w_cur = w_new
@@ -194,8 +213,11 @@ def _simulate_offset(
             oneway_to = 0.0
 
         gross = float(np.dot(w_cur, exec_ret[t + 1])) + (1.0 - float(np.sum(w_cur))) * LIQUID_DAILY_YIELD
+        day_net = gross - oneway_to * (BASE_ONEWAY_BPS / 10000.0)
+        all_hist_rets.append(day_net)
+
         if mask[t + 1]:
-            net_rets.append(gross - oneway_to * (BASE_ONEWAY_BPS / 10000.0))
+            net_rets.append(day_net)
             stress_rets.append(gross - oneway_to * (STRESS_ONEWAY_BPS / 10000.0))
             bench_rets.append(float(nifty_ret[t + 1]))
             turnovers.append(oneway_to)
@@ -294,7 +316,6 @@ def evaluate_panel_strategy(
         if stats["annual_turnover"] > KILL_GATES["max_annual_turnover"]:
             reasons.append(f"TO {stats['annual_turnover']}x > {KILL_GATES['max_annual_turnover']}x")
 
-        # Multi-offset stability audit for strategies clearing initial gates
         if not reasons:
             offsets = sorted(set(np.linspace(0, rebalance_days - 1, min(rebalance_days, 5), dtype=int)))
             off_sharpes = [stats["stress_sharpe"]]
