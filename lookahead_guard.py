@@ -17,7 +17,7 @@ def validate_code_ast(code: str) -> tuple[bool, str]:
 
     has_fn = False
     for node in ast.walk(tree):
-        if isinstance(node, ast.FunctionDef) and node.name == "generate_signals":
+        if isinstance(node, ast.FunctionDef) and node.name == "score_universe":
             has_fn = True
         elif isinstance(node, ast.Import):
             for alias in node.names:
@@ -31,7 +31,6 @@ def validate_code_ast(code: str) -> tuple[bool, str]:
         elif isinstance(node, ast.Call):
             if isinstance(node.func, ast.Name) and node.func.id in FORBIDDEN_CALLS:
                 return False, f"Forbidden call: {node.func.id}"
-            # Block negative shifts like .shift(-1)
             if isinstance(node.func, ast.Attribute) and node.func.attr == "shift":
                 for arg in node.args:
                     if isinstance(arg, ast.UnaryOp) and isinstance(arg.op, ast.USub):
@@ -42,11 +41,11 @@ def validate_code_ast(code: str) -> tuple[bool, str]:
             return False, f"Forbidden dunder attribute: {node.attr}"
 
     if not has_fn:
-        return False, "Missing generate_signals(df) function"
+        return False, "Missing score_universe(panel) function"
     return True, "OK"
 
 
-def compile_signal_fn(code: str):
+def compile_score_fn(code: str):
     ok, msg = validate_code_ast(code)
     if not ok:
         raise ValueError(msg)
@@ -62,33 +61,39 @@ def compile_signal_fn(code: str):
     }
     local_ns = {}
     exec(code, safe_globals, local_ns)
-    return local_ns["generate_signals"]
+    return local_ns["score_universe"]
 
 
-def check_lookahead(signal_fn, sample_df: pd.DataFrame) -> tuple[bool, str]:
-    """Prefix-truncation test: signals at bar t must not change when future bars are removed."""
-    if len(sample_df) < 1500:
-        return False, "Sample DataFrame too short for lookahead test"
+def _slice_panel(panel: dict, end_idx: int) -> dict:
+    return {k: v.iloc[:end_idx].copy() for k, v in panel.items()}
 
-    sub = sample_df.iloc[:2000].copy()
+
+def check_lookahead(score_fn, disc_panel: dict) -> tuple[bool, str]:
+    """Prefix-truncation test: cross-sectional scores at day t must not change when future days are removed."""
+    ref = disc_panel["close"]
+    n = len(ref)
+    if n < 500:
+        return False, "Panel too short for lookahead test"
+
     try:
-        full_sig = pd.Series(signal_fn(sub.copy()), index=sub.index).fillna(0).astype(np.int8)
+        full_scores = score_fn(_slice_panel(disc_panel, n))
     except Exception as e:
-        return False, f"Execution error on full slice: {e}"
+        return False, f"Execution error on full panel: {e}"
 
-    if not set(full_sig.unique()).issubset({-1, 0, 1}):
-        return False, "Signals must only contain -1, 0, or 1"
+    if not isinstance(full_scores, pd.DataFrame) or full_scores.shape != ref.shape:
+        return False, f"Output must be DataFrame with shape {ref.shape}"
+    if not full_scores.index.equals(ref.index) or not full_scores.columns.equals(ref.columns):
+        return False, "Output index/columns must match panel['close']"
 
-    for cutoff in (600, 1200, 1750):
+    full_vals = full_scores.astype(np.float64).values
+    for cutoff in (250, 450, min(650, n - 50)):
         try:
-            trunc_sig = pd.Series(
-                signal_fn(sub.iloc[:cutoff].copy()), index=sub.index[:cutoff]
-            ).fillna(0).astype(np.int8)
+            trunc_scores = score_fn(_slice_panel(disc_panel, cutoff))
         except Exception as e:
-            return False, f"Execution error on truncated slice ({cutoff}): {e}"
+            return False, f"Execution error at cutoff={cutoff}: {e}"
 
-        if not np.array_equal(full_sig.values[:cutoff], trunc_sig.values):
-            diffs = int(np.sum(full_sig.values[:cutoff] != trunc_sig.values))
-            return False, f"Lookahead bias detected: {diffs} bars changed at cutoff={cutoff}"
+        trunc_vals = trunc_scores.astype(np.float64).values
+        if not np.allclose(full_vals[:cutoff], trunc_vals, rtol=1e-5, atol=1e-7, equal_nan=True):
+            return False, f"Lookahead bias detected at cutoff={cutoff}"
 
     return True, "PASS"
