@@ -183,7 +183,6 @@ def _simulate_offset(
                 )[0]
                 if len(eligible) > 0:
                     ranked = eligible[np.argsort(sc[eligible])[::-1]]
-                    # Hold-2K Hysteresis: keep existing positions still inside Top 2*K
                     top_2k = set(ranked[: top_k * 2].tolist())
                     held = [j for j in np.where(w_cur > 1e-6)[0].tolist() if j in top_2k]
                     adds = [j for j in ranked.tolist() if j not in held][: max(0, top_k - len(held))]
@@ -194,7 +193,6 @@ def _simulate_offset(
                         w = inv_v / np.sum(inv_v)
                         w = np.minimum(w, MAX_SINGLE_WEIGHT)
 
-                        # Causal 18% Portfolio Volatility Target
                         if len(all_hist_rets) >= 15:
                             p_vol = float(np.std(all_hist_rets[-20:])) * np.sqrt(252.0)
                             vol_scale = float(np.clip(TARGET_PORT_VOL / max(p_vol, 0.05), MIN_EXPOSURE_FLOOR, 1.0))
@@ -294,45 +292,65 @@ def evaluate_panel_strategy(
     valid_n = (nc[:-1] > 0) & np.isfinite(nc[:-1]) & np.isfinite(nc[1:])
     nifty_ret[:-1] = np.where(valid_n, (nc[1:] / nc[:-1]) - 1.0, 0.0)
 
+    offsets = sorted(set(np.linspace(0, rebalance_days - 1, min(rebalance_days, 5), dtype=int)))
+
+    # Multi-offset median for OOS (permanently blocks lucky single-offset OOS passes)
+    if split == "oos":
+        runs = [
+            _simulate_offset(
+                scores, vol_20, exec_px, exec_ret, nifty_ret, gate, mask,
+                top_k, rebalance_days, use_regime_gate, offset=int(off),
+            )
+            for off in offsets
+        ]
+        return {
+            "net_sharpe": round(float(np.median([r["net_sharpe"] for r in runs])), 3),
+            "stress_sharpe": round(float(np.median([r["stress_sharpe"] for r in runs])), 3),
+            "worst_offset_stress_sharpe": round(float(min(r["stress_sharpe"] for r in runs)), 3),
+            "net_cagr": round(float(np.median([r["net_cagr"] for r in runs])), 2),
+            "bench_cagr": runs[0]["bench_cagr"],
+            "excess_cagr": round(float(np.median([r["excess_cagr"] for r in runs])), 2),
+            "info_ratio": round(float(np.median([r["info_ratio"] for r in runs])), 3),
+            "max_dd_pct": round(float(max(r["max_dd_pct"] for r in runs)), 2),
+            "annual_turnover": round(float(np.median([r["annual_turnover"] for r in runs])), 2),
+        }
+
     stats = _simulate_offset(
         scores, vol_20, exec_px, exec_ret, nifty_ret, gate, mask,
         top_k, rebalance_days, use_regime_gate, offset=0,
     )
 
-    if split == "discovery":
-        reasons = []
-        if stats["net_sharpe"] < KILL_GATES["min_net_sharpe"]:
-            reasons.append(f"Sh {stats['net_sharpe']} < {KILL_GATES['min_net_sharpe']}")
-        if stats["stress_sharpe"] < KILL_GATES["min_stress_sharpe"]:
-            reasons.append(f"StrSh {stats['stress_sharpe']} < {KILL_GATES['min_stress_sharpe']}")
-        if stats["excess_cagr"] < KILL_GATES["min_excess_cagr"]:
-            reasons.append(f"ExcessCAGR {stats['excess_cagr']}% < {KILL_GATES['min_excess_cagr']}%")
-        if stats["info_ratio"] < KILL_GATES["min_info_ratio"]:
-            reasons.append(f"IR {stats['info_ratio']} < {KILL_GATES['min_info_ratio']}")
-        if stats["max_dd_pct"] > KILL_GATES["max_dd_pct"]:
-            reasons.append(f"DD {stats['max_dd_pct']}% > {KILL_GATES['max_dd_pct']}%")
-        if stats["folds_passed"] < KILL_GATES["min_folds_passed"]:
-            reasons.append(f"Folds {stats['folds_passed']}/5 < {KILL_GATES['min_folds_passed']}")
-        if stats["annual_turnover"] > KILL_GATES["max_annual_turnover"]:
-            reasons.append(f"TO {stats['annual_turnover']}x > {KILL_GATES['max_annual_turnover']}x")
+    reasons = []
+    if stats["net_sharpe"] < KILL_GATES["min_net_sharpe"]:
+        reasons.append(f"Sh {stats['net_sharpe']} < {KILL_GATES['min_net_sharpe']}")
+    if stats["stress_sharpe"] < KILL_GATES["min_stress_sharpe"]:
+        reasons.append(f"StrSh {stats['stress_sharpe']} < {KILL_GATES['min_stress_sharpe']}")
+    if stats["excess_cagr"] < KILL_GATES["min_excess_cagr"]:
+        reasons.append(f"ExcessCAGR {stats['excess_cagr']}% < {KILL_GATES['min_excess_cagr']}%")
+    if stats["info_ratio"] < KILL_GATES["min_info_ratio"]:
+        reasons.append(f"IR {stats['info_ratio']} < {KILL_GATES['min_info_ratio']}")
+    if stats["max_dd_pct"] > KILL_GATES["max_dd_pct"]:
+        reasons.append(f"DD {stats['max_dd_pct']}% > {KILL_GATES['max_dd_pct']}%")
+    if stats["folds_passed"] < KILL_GATES["min_folds_passed"]:
+        reasons.append(f"Folds {stats['folds_passed']}/5 < {KILL_GATES['min_folds_passed']}")
+    if stats["annual_turnover"] > KILL_GATES["max_annual_turnover"]:
+        reasons.append(f"TO {stats['annual_turnover']}x > {KILL_GATES['max_annual_turnover']}x")
 
-        if not reasons:
-            offsets = sorted(set(np.linspace(0, rebalance_days - 1, min(rebalance_days, 5), dtype=int)))
-            off_sharpes = [stats["stress_sharpe"]]
-            for off in offsets:
-                if off == 0:
-                    continue
-                ost = _simulate_offset(
-                    scores, vol_20, exec_px, exec_ret, nifty_ret, gate, mask,
-                    top_k, rebalance_days, use_regime_gate, offset=int(off),
-                )
-                off_sharpes.append(ost["stress_sharpe"])
-            worst_off = round(min(off_sharpes), 3)
-            stats["worst_offset_stress_sharpe"] = worst_off
-            if worst_off < KILL_GATES["min_worst_offset_sharpe"]:
-                reasons.append(f"WorstOffsetStrSh {worst_off} < {KILL_GATES['min_worst_offset_sharpe']}")
+    if not reasons:
+        off_sharpes = [stats["stress_sharpe"]]
+        for off in offsets:
+            if off == 0:
+                continue
+            ost = _simulate_offset(
+                scores, vol_20, exec_px, exec_ret, nifty_ret, gate, mask,
+                top_k, rebalance_days, use_regime_gate, offset=int(off),
+            )
+            off_sharpes.append(ost["stress_sharpe"])
+        worst_off = round(min(off_sharpes), 3)
+        stats["worst_offset_stress_sharpe"] = worst_off
+        if worst_off < KILL_GATES["min_worst_offset_sharpe"]:
+            reasons.append(f"WorstOffsetStrSh {worst_off} < {KILL_GATES['min_worst_offset_sharpe']}")
 
-        stats["passed"] = len(reasons) == 0
-        stats["fail_reasons"] = reasons
-
+    stats["passed"] = len(reasons) == 0
+    stats["fail_reasons"] = reasons
     return stats
