@@ -1,5 +1,6 @@
-Focus ONLY on high-selectivity multi-day institutional structure (do NOT rely on standalone PDH/PDL, OR, or VWAP alone):
-- Fresh 20-day or 60-day high breakouts (`close > high_20d` / `high_60d`) confirmed by daily uptrend (`above_20d_sma == 1`, `above_50d_sma == 1`) and strong institutional volume (`tod_rvol >= 2.5`)
-- Pullback/retest into daily support (`daily_sma20` or prior 20-day breakout zone) with bullish rejection candle and rising `tod_rvol`
-- Overnight gap-up (`gap_pct >= 0.015`) above `high_20d` holding above `vwap` after 09:45 IST (`bar_min >= 585`)
-Keep trades selective (100-800 trades/year across NIFTY 200).
+Explore high-conviction cross-sectional multi-day alphas across NIFTY 200 (long-only Top-K, inverse-vol weighted, 09:30 IST next-day fills, 40-60 bps CNC costs):
+- Risk-adjusted momentum (e.g., 20d/60d return divided by vol_20d) combined with proximity to 60-day highs (`dist_high_60d`)
+- Overnight vs. intraday return decomposition (buying stocks with strong cumulative `overnight_ret` institutional flow while filtering out overextended intraday spikes)
+- Short-horizon pullback inside an established uptrend (positive `ret_60d` + sharp 3d-5d dip + rising `rvol_20d`)
+- Volatility compression breakout (`vol_20d / vol_60d` low combined with positive `ret_5d` and `rvol_20d` expansion)
+Prioritize low turnover (rebalance_days 5-20) and cross-fold stability over peak backtest return.
