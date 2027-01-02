@@ -1,22 +1,14 @@
-name: AI Intraday Strategy Lab
+name: Cross-Sectional Panel Lab
 
 on:
   schedule:
     - cron: "0 18 * * *"   # Daily 11:30 PM IST
   workflow_dispatch:
     inputs:
-      mode:
-        description: "Strategy horizon"
-        required: false
-        default: "swing"
-        type: choice
-        options:
-          - swing
-          - intraday
       ideas:
-        description: "Number of AI strategies to generate and test"
+        description: "Number of strategies to explore/mutate"
         required: false
-        default: "5"
+        default: "8"
 
 permissions:
   contents: write
@@ -24,7 +16,7 @@ permissions:
 jobs:
   discover:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 45
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4
@@ -44,20 +36,19 @@ jobs:
           tar -xzf /tmp/nifty200_5m.tar.gz -C /tmp/nse_data
           rm -f /tmp/nifty200_5m.tar.gz
 
-      - name: Run AI Strategy Lab
+      - name: Run Cross-Sectional Panel Lab
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_ID: ${{ secrets.TELEGRAM_ID }}
         run: |
-          MODE="${{ github.event.inputs.mode || 'swing' }}"
-          IDEAS="${{ github.event.inputs.ideas || '5' }}"
-          python run_lab.py --data-dir /tmp/nse_data --mode "$MODE" --ideas "$IDEAS"
+          IDEAS="${{ github.event.inputs.ideas || '8' }}"
+          python run_lab.py --data-dir /tmp/nse_data --ideas "$IDEAS"
 
       - name: Commit graveyard & survivors
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add graveyard.json survivors/ || true
-          git diff --staged --quiet || git commit -m "chore: update AI lab graveyard & survivors"
+          git diff --staged --quiet || git commit -m "chore: update panel lab graveyard & survivors"
           git push
