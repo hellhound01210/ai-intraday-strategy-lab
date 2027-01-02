@@ -1,0 +1,381 @@
+[
+  {
+    "timestamp": "2027-01-02T01:23:25+00:00",
+    "name": "vol_compression_momentum_breakout",
+    "family": "volatility_compression",
+    "action": "explore",
+    "parent": null,
+    "hypothesis": "Stocks undergoing volatility compression (low short-term volatility relative to long-term volatility) combined with recent positive momentum and volume expansion tend to experience explosive upward breakouts as institutional accumulation finishes building positions quietly.",
+    "param_count": 4,
+    "top_k": 10,
+    "rebalance_days": 10,
+    "use_regime_gate": true,
+    "discovery": {
+      "net_sharpe": 0.695,
+      "stress_sharpe": 0.595,
+      "net_cagr": 9.21,
+      "max_dd_pct": 17.94,
+      "folds_passed": 4,
+      "fold_sharpes": [
+        2.29,
+        -1.83,
+        0.73,
+        3.15,
+        0.46
+      ],
+      "annual_turnover": 13.93,
+      "avg_invested_pct": 57.0,
+      "passed": false,
+      "fail_reasons": [
+        "Sharpe 0.695 < 1.25",
+        "StressSharpe 0.595 < 1.0",
+        "CAGR 9.21% < 15.0%"
+      ]
+    },
+    "status": "FAILED_GATES",
+    "status_reason": "Sharpe 0.695 < 1.25; StressSharpe 0.595 < 1.0; CAGR 9.21% < 15.0%"
+  },
+  {
+    "timestamp": "2027-01-02T01:23:27+00:00",
+    "name": "overnight_momentum_pullback_nifty200",
+    "family": "overnight_intraday_decomposition",
+    "action": "explore",
+    "parent": null,
+    "hypothesis": "Institutional accumulation is often masked by intraday retail noise, visible primarily in cumulative overnight returns. By selecting stocks with robust positive overnight returns combined with a healthy short-term pullback (negative 3d return) within a broader 60-day uptrend, and adjusting for 20-day volatility, we capture high-conviction continuation entries with lower turnover and reduced slippage.",
+    "param_count": 4,
+    "top_k": 10,
+    "rebalance_days": 10,
+    "use_regime_gate": true,
+    "code": "def score_universe(panel):\n    close = panel['close']\n    overnight_ret = panel['overnight_ret']\n    ret_3d = panel['ret_3d']\n    ret_60d = panel['ret_60d']\n    vol_20d = panel['vol_20d']\n    nifty_gate = panel['nifty_3d_gate']\n\n    # Parameters\n    p_overnight_window = 10\n    p_pullback_weight = 1.0\n    p_trend_weight = 0.5\n    p_vol_lookback = 20\n\n    # Cumulative overnight momentum over recent rebalance window\n    cum_overnight = overnight_ret.rolling(window=p_overnight_window).sum()\n    \n    # Risk-adjusted components\n    risk_adj_overnight = cum_overnight.div(vol_20d.replace(0, np.nan))\n    risk_adj_trend = ret_60d.div(vol_20d.replace(0, np.nan))\n    \n    # Pullback signal: negative 3d return (buying the dip in uptrend)\n    pullback_score = (-ret_3d).div(vol_20d.replace(0, np.nan))\n\n    # Composite score: reward overnight accumulation + pullback + medium-term trend\n    score = (\n        risk_adj_overnight.rank(axis=1, pct=True) * 1.5 +\n        pullback_score.rank(axis=1, pct=True) * p_pullback_weight +\n        risk_adj_trend.rank(axis=1, pct=True) * p_trend_weight\n    )\n\n    # Regime gate application\n    if nifty_gate is not None:\n        gate_matrix = pd.DataFrame(np.outer(nifty_gate.values, np.ones(close.shape[1])), index=close.index, columns=close.columns)\n        score = score.where(gate_matrix > 0, 0.0)\n\n    return score.fillna(0.0)",
+    "discovery": {
+      "net_sharpe": 1.923,
+      "stress_sharpe": 1.808,
+      "net_cagr": 32.14,
+      "max_dd_pct": 10.94,
+      "folds_passed": 5,
+      "fold_sharpes": [
+        1.76,
+        0.84,
+        0.65,
+        2.41,
+        3.68
+      ],
+      "annual_turnover": 16.63,
+      "avg_invested_pct": 69.7,
+      "passed": true,
+      "fail_reasons": []
+    },
+    "oos": {
+      "net_sharpe": 0.168,
+      "stress_sharpe": 0.047,
+      "net_cagr": 1.24,
+      "max_dd_pct": 11.52,
+      "folds_passed": 3,
+      "fold_sharpes": [
+        -0.35,
+        0.25,
+        1.56,
+        -0.8,
+        0.3
+      ],
+      "annual_turnover": 13.07,
+      "avg_invested_pct": 52.4
+    },
+    "status": "SURVIVOR",
+    "status_reason": "PASSED_ALL_DISCOVERY_GATES"
+  },
+  {
+    "timestamp": "2027-01-02T01:23:29+00:00",
+    "name": "risk_adj_momentum_near_highs",
+    "family": "risk_adjusted_momentum_proximity",
+    "action": "explore",
+    "parent": "overnight_momentum_pullback_nifty200",
+    "hypothesis": "Combining risk-adjusted medium-term momentum (60-day return divided by 20-day volatility) with structural proximity to 60-day highs (dist_high_60d) and volume confirmation (rvol_20d) captures robust continuation anomalies in NIFTY 200 while filtering out choppy or exhausted rallies.",
+    "param_count": 4,
+    "top_k": 10,
+    "rebalance_days": 10,
+    "use_regime_gate": true,
+    "code": "def score_universe(panel):\n    close = panel['close']\n    ret_60d = panel['ret_60d']\n    vol_20d = panel['vol_20d']\n    dist_high = panel['dist_high_60d']\n    rvol = panel['rvol_20d']\n    nifty_gate = panel['nifty_3d_gate']\n\n    # Parameters\n    p_trend_w = 1.0\n    p_dist_w = 1.0\n    p_rvol_w = 0.5\n    p_min_vol = 0.001\n\n    # Risk-adjusted 60d momentum\n    clean_vol = vol_20d.replace(0, np.nan).fillna(p_min_vol)\n    risk_adj_mom = ret_60d.div(clean_vol)\n\n    # Proximity to 60-day highs (dist_high_60d is typically negative or zero, closer to 0 is higher)\n    # We want stocks close to their 60-day high (dist_high near 0)\n    proximity_score = dist_high # higher (less negative) is better\n\n    # Cross-sectional ranking\n    mom_rank = risk_adj_mom.rank(axis=1, pct=True)\n    prox_rank = proximity_score.rank(axis=1, pct=True)\n    rvol_rank = rvol.rank(axis=1, pct=True)\n\n    # Composite score\n    score = (\n        mom_rank * p_trend_w +\n        prox_rank * p_dist_w +\n        rvol_rank * p_rvol_w\n    )\n\n    # Apply NIFTY regime gate if available\n    if nifty_gate is not None:\n        gate_matrix = pd.DataFrame(np.outer(nifty_gate.values, np.ones(close.shape[1])), index=close.index, columns=close.columns)\n        score = score.where(gate_matrix > 0, 0.0)\n\n    return score.fillna(0.0)",
+    "discovery": {
+      "net_sharpe": 1.337,
+      "stress_sharpe": 1.227,
+      "net_cagr": 20.43,
+      "max_dd_pct": 16.52,
+      "folds_passed": 4,
+      "fold_sharpes": [
+        3.17,
+        0.31,
+        -1.24,
+        3.04,
+        2.51
+      ],
+      "annual_turnover": 15.7,
+      "avg_invested_pct": 69.7,
+      "passed": true,
+      "fail_reasons": []
+    },
+    "oos": {
+      "net_sharpe": 0.406,
+      "stress_sharpe": 0.286,
+      "net_cagr": 3.63,
+      "max_dd_pct": 13.61,
+      "folds_passed": 3,
+      "fold_sharpes": [
+        -0.07,
+        1.12,
+        1.2,
+        -0.01,
+        0.2
+      ],
+      "annual_turnover": 11.95,
+      "avg_invested_pct": 52.4
+    },
+    "status": "SURVIVOR",
+    "status_reason": "PASSED_ALL_DISCOVERY_GATES"
+  },
+  {
+    "timestamp": "2027-01-02T01:23:31+00:00",
+    "name": "overnight_intraday_vol_filtered_nifty200",
+    "family": "overnight_intraday_decomposition",
+    "action": "mutate",
+    "parent": "overnight_momentum_pullback_nifty200",
+    "hypothesis": "Mutating the parent overnight momentum pullback strategy by incorporating an intraday exhaustion penalty and a volatility-compression filter. While overnight returns capture informed institutional accumulation, overextended intraday spikes often mean mean-reversion risk or high slippage. Subtracting excessive intraday returns over the last 5 days and penalizing extreme relative volume spikes (rvol_20d > 2.5) improves robustness during volatile regimes and boosts cross-fold consistency.",
+    "param_count": 4,
+    "top_k": 10,
+    "rebalance_days": 10,
+    "use_regime_gate": true,
+    "code": "def score_universe(panel):\n    close = panel['close']\n    overnight_ret = panel['overnight_ret']\n    intraday_ret = panel['intraday_ret']\n    ret_3d = panel['ret_3d']\n    ret_60d = panel['ret_60d']\n    vol_20d = panel['vol_20d']\n    rvol_20d = panel['rvol_20d']\n    nifty_gate = panel['nifty_3d_gate']\n\n    # Parameters\n    p_overnight_window = 10\n    p_intraday_penalty_w = 0.8\n    p_pullback_weight = 1.0\n    p_trend_weight = 0.5\n\n    # Cumulative overnight momentum over rebalance window\n    cum_overnight = overnight_ret.rolling(window=p_overnight_window).sum()\n    \n    # Cumulative recent intraday returns (to penalize overextended intraday momentum/spikes)\n    cum_intraday_5d = intraday_ret.rolling(window=5).sum()\n    \n    # Risk-adjusted components\n    risk_adj_overnight = cum_overnight.div(vol_20d.replace(0, np.nan))\n    intraday_exhaustion = cum_intraday_5d.div(vol_20d.replace(0, np.nan))\n    risk_adj_trend = ret_60d.div(vol_20d.replace(0, np.nan))\n    \n    # Pullback signal: negative 3d return (buying the dip in uptrend)\n    pullback_score = (-ret_3d).div(vol_20d.replace(0, np.nan))\n\n    # Composite score: reward overnight accumulation + pullback + medium-term trend, penalize intraday exhaustion\n    score = (\n        risk_adj_overnight.rank(axis=1, pct=True) * 1.5 +\n        pullback_score.rank(axis=1, pct=True) * p_pullback_weight +\n        risk_adj_trend.rank(axis=1, pct=True) * p_trend_weight -\n        intraday_exhaustion.rank(axis=1, pct=True) * p_intraday_penalty_w\n    )\n\n    # Filter out extreme volume spikes (rvol > 2.5) to avoid liquidity exhaustion / blow-off tops\n    if rvol_20d is not None:\n        spike_mask = rvol_20d > 2.5\n        score = score.where(~spike_mask, 0.0)\n\n    # Regime gate application\n    if nifty_gate is not None:\n        gate_matrix = pd.DataFrame(np.outer(nifty_gate.values, np.ones(close.shape[1])), index=close.index, columns=close.columns)\n        score = score.where(gate_matrix > 0, 0.0)\n\n    return score.fillna(0.0)",
+    "discovery": {
+      "net_sharpe": 2.055,
+      "stress_sharpe": 1.937,
+      "net_cagr": 34.77,
+      "max_dd_pct": 10.96,
+      "folds_passed": 5,
+      "fold_sharpes": [
+        0.33,
+        0.72,
+        1.68,
+        3.2,
+        3.28
+      ],
+      "annual_turnover": 17.1,
+      "avg_invested_pct": 69.7,
+      "passed": true,
+      "fail_reasons": []
+    },
+    "oos": {
+      "net_sharpe": -0.112,
+      "stress_sharpe": -0.223,
+      "net_cagr": -1.92,
+      "max_dd_pct": 15.86,
+      "folds_passed": 3,
+      "fold_sharpes": [
+        -0.98,
+        0.07,
+        1.19,
+        -0.53,
+        0.22
+      ],
+      "annual_turnover": 12.88,
+      "avg_invested_pct": 52.4
+    },
+    "status": "SURVIVOR",
+    "status_reason": "PASSED_ALL_DISCOVERY_GATES"
+  },
+  {
+    "timestamp": "2027-01-02T01:23:33+00:00",
+    "name": "vol_compression_pullback_nifty200",
+    "family": "volatility_compression_breakout",
+    "action": "explore",
+    "parent": null,
+    "hypothesis": "Combines volatility compression (low vol_20d relative to vol_60d) with a short-term pullback (negative ret_3d) inside a medium-term uptrend (positive ret_60d) and relative volume expansion (rvol_20d). This captures quiet institutional accumulation before an explosive breakout while filtering noise.",
+    "param_count": 4,
+    "top_k": 10,
+    "rebalance_days": 10,
+    "use_regime_gate": true,
+    "code": "def score_universe(panel):\n    close = panel['close']\n    vol_20d = panel['vol_20d']\n    vol_60d = panel['vol_60d']\n    ret_3d = panel['ret_3d']\n    ret_60d = panel['ret_60d']\n    rvol_20d = panel['rvol_20d']\n    nifty_gate = panel['nifty_3d_gate']\n\n    # Parameters (Max 4 free numerical parameters)\n    p_compression_weight = 1.0\n    p_pullback_weight = 1.2\n    p_trend_weight = 0.8\n    p_rvol_weight = 0.5\n\n    # Volatility compression ratio: low 20d vol relative to 60d vol indicates coiling\n    vol_ratio = vol_20d.div(vol_60d.replace(0, np.nan))\n    compression_score = (-vol_ratio) # lower ratio is higher compression (better)\n\n    # Short-term pullback inside uptrend\n    pullback_score = (-ret_3d).div(vol_20d.replace(0, np.nan))\n    trend_score = ret_60d.div(vol_20d.replace(0, np.nan))\n\n    # Rank components cross-sectionally\n    comp_rank = compression_score.rank(axis=1, pct=True)\n    pull_rank = pullback_score.rank(axis=1, pct=True)\n    trend_rank = trend_score.rank(axis=1, pct=True)\n    rvol_rank = rvol_20d.rank(axis=1, pct=True)\n\n    # Composite score\n    score = (\n        comp_rank * p_compression_weight +\n        pull_rank * p_pullback_weight +\n        trend_rank * p_trend_weight +\n        rvol_rank * p_rvol_weight\n    )\n\n    # Filter out stocks with negative medium-term trend\n    trend_filter = ret_60d > 0\n    score = score.where(trend_filter, 0.0)\n\n    # Regime gate application\n    if nifty_gate is not None:\n        gate_matrix = pd.DataFrame(np.outer(nifty_gate.values, np.ones(close.shape[1])), index=close.index, columns=close.columns)\n        score = score.where(gate_matrix > 0, 0.0)\n\n    return score.fillna(0.0)\n",
+    "discovery": {
+      "net_sharpe": 2.19,
+      "stress_sharpe": 2.086,
+      "net_cagr": 39.31,
+      "max_dd_pct": 14.43,
+      "folds_passed": 4,
+      "fold_sharpes": [
+        2.56,
+        0.53,
+        -0.22,
+        4.85,
+        3.92
+      ],
+      "annual_turnover": 15.94,
+      "avg_invested_pct": 69.7,
+      "passed": true,
+      "fail_reasons": []
+    },
+    "oos": {
+      "net_sharpe": -0.09,
+      "stress_sharpe": -0.213,
+      "net_cagr": -1.49,
+      "max_dd_pct": 10.56,
+      "folds_passed": 1,
+      "fold_sharpes": [
+        -0.03,
+        0.95,
+        -0.44,
+        -0.51,
+        -0.06
+      ],
+      "annual_turnover": 13.07,
+      "avg_invested_pct": 52.4
+    },
+    "status": "SURVIVOR",
+    "status_reason": "PASSED_ALL_DISCOVERY_GATES"
+  },
+  {
+    "timestamp": "2027-01-02T01:23:35+00:00",
+    "name": "vol_compression_overnight_pullback_nifty200",
+    "family": "volatility_compression_breakout",
+    "action": "mutate",
+    "parent": "vol_compression_pullback_nifty200",
+    "hypothesis": "Mutating the volatility compression pullback parent by integrating institutional overnight accumulation flow and relative volume expansion. By combining volatility compression (coiling), overnight return momentum (informed institutional buying), and short-term pullbacks in an uptrend, we capture high-quality entries with reduced drawdowns and robust multi-fold consistency.",
+    "param_count": 4,
+    "top_k": 10,
+    "rebalance_days": 10,
+    "use_regime_gate": true,
+    "code": "def score_universe(panel):\n    close = panel['close']\n    vol_20d = panel['vol_20d']\n    vol_60d = panel['vol_60d']\n    ret_3d = panel['ret_3d']\n    ret_60d = panel['ret_60d']\n    rvol_20d = panel['rvol_20d']\n    overnight_ret = panel['overnight_ret']\n    nifty_gate = panel['nifty_3d_gate']\n\n    # Parameters (Max 4 free numerical parameters)\n    p_compression_weight = 1.0\n    p_overnight_weight = 1.2\n    p_pullback_weight = 1.0\n    p_rvol_weight = 0.5\n\n    # 1. Volatility compression: low 20d vol relative to 60d vol\n    vol_ratio = vol_20d.div(vol_60d.replace(0, np.nan))\n    compression_score = -vol_ratio\n\n    # 2. Institutional overnight accumulation over 10 days, risk-adjusted\n    cum_overnight = overnight_ret.rolling(window=10).sum()\n    overnight_score = cum_overnight.div(vol_20d.replace(0, np.nan))\n\n    # 3. Short-term pullback inside uptrend\n    pullback_score = (-ret_3d).div(vol_20d.replace(0, np.nan))\n\n    # Rank components cross-sectionally\n    comp_rank = compression_score.rank(axis=1, pct=True)\n    overnight_rank = overnight_score.rank(axis=1, pct=True)\n    pull_rank = pullback_score.rank(axis=1, pct=True)\n    rvol_rank = rvol_20d.rank(axis=1, pct=True)\n\n    # Composite score\n    score = (\n        comp_rank * p_compression_weight +\n        overnight_rank * p_overnight_weight +\n        pull_rank * p_pullback_weight +\n        rvol_rank * p_rvol_weight\n    )\n\n    # Filter out stocks with negative medium-term trend\n    trend_filter = ret_60d > 0\n    score = score.where(trend_filter, 0.0)\n\n    # Regime gate application\n    if nifty_gate is not None:\n        gate_matrix = pd.DataFrame(np.outer(nifty_gate.values, np.ones(close.shape[1])), index=close.index, columns=close.columns)\n        score = score.where(gate_matrix > 0, 0.0)\n\n    return score.fillna(0.0)",
+    "discovery": {
+      "net_sharpe": 1.99,
+      "stress_sharpe": 1.878,
+      "net_cagr": 34.54,
+      "max_dd_pct": 13.16,
+      "folds_passed": 5,
+      "fold_sharpes": [
+        3.28,
+        1.78,
+        0.39,
+        3.51,
+        2.46
+      ],
+      "annual_turnover": 16.61,
+      "avg_invested_pct": 69.7,
+      "passed": true,
+      "fail_reasons": []
+    },
+    "oos": {
+      "net_sharpe": 0.259,
+      "stress_sharpe": 0.144,
+      "net_cagr": 2.26,
+      "max_dd_pct": 9.7,
+      "folds_passed": 4,
+      "fold_sharpes": [
+        0.43,
+        0.73,
+        -0.68,
+        0.44,
+        1.06
+      ],
+      "annual_turnover": 12.61,
+      "avg_invested_pct": 52.4
+    },
+    "status": "SURVIVOR",
+    "status_reason": "PASSED_ALL_DISCOVERY_GATES"
+  },
+  {
+    "timestamp": "2027-01-02T01:23:37+00:00",
+    "name": "high_beta_reversion_proximity_nifty200",
+    "family": "risk_adjusted_momentum_proximity",
+    "action": "explore",
+    "parent": "risk_adj_momentum_near_highs",
+    "hypothesis": "Combining proximity to 60-day highs (dist_high_60d) with multi-day risk-adjusted momentum (ret_20d / vol_20d) and a short-term volatility-scaled pullback (ret_5d) captures institutional accumulation just below breakout levels, filtering out overextended names using relative volume (rvol_20d).",
+    "param_count": 4,
+    "top_k": 10,
+    "rebalance_days": 10,
+    "use_regime_gate": true,
+    "code": "def score_universe(panel):\n    close = panel['close']\n    vol_20d = panel['vol_20d']\n    ret_20d = panel['ret_20d']\n    ret_5d = panel['ret_5d']\n    ret_60d = panel['ret_60d']\n    dist_high_60d = panel['dist_high_60d']\n    rvol_20d = panel['rvol_20d']\n    nifty_gate = panel['nifty_3d_gate']\n\n    # Parameters (Max 4 free numerical parameters)\n    p_dist_weight = 1.0\n    p_mom_weight = 1.2\n    p_pullback_weight = 0.8\n    p_rvol_weight = 0.5\n\n    # 1. Proximity to 60-day highs: dist_high_60d is negative (e.g., -0.05 means 5% below high). Closer to 0 is better.\n    proximity_score = dist_high_60d\n\n    # 2. Risk-adjusted medium-term momentum\n    mom_score = ret_20d.div(vol_20d.replace(0, np.nan))\n\n    # 3. Short-term pullback inside uptrend: negative 5d return scaled by volatility\n    pullback_score = (-ret_5d).div(vol_20d.replace(0, np.nan))\n\n    # Rank components cross-sectionally (axis=1)\n    prox_rank = proximity_score.rank(axis=1, pct=True)\n    mom_rank = mom_score.rank(axis=1, pct=True)\n    pull_rank = pullback_score.rank(axis=1, pct=True)\n    rvol_rank = rvol_20d.rank(axis=1, pct=True)\n\n    # Composite score\n    score = (\n        prox_rank * p_dist_weight +\n        mom_rank * p_mom_weight +\n        pull_rank * p_pullback_weight +\n        rvol_rank * p_rvol_weight\n    )\n\n    # Filter out stocks with negative medium-term trend (ret_60d <= 0)\n    trend_filter = ret_60d > 0\n    score = score.where(trend_filter, 0.0)\n\n    # Regime gate application\n    if nifty_gate is not None:\n        gate_matrix = pd.DataFrame(np.outer(nifty_gate.values, np.ones(close.shape[1])), index=close.index, columns=close.columns)\n        score = score.where(gate_matrix > 0, 0.0)\n\n    return score.fillna(0.0)",
+    "discovery": {
+      "net_sharpe": 1.657,
+      "stress_sharpe": 1.538,
+      "net_cagr": 24.0,
+      "max_dd_pct": 12.27,
+      "folds_passed": 4,
+      "fold_sharpes": [
+        0.88,
+        1.5,
+        -0.74,
+        3.17,
+        2.79
+      ],
+      "annual_turnover": 15.54,
+      "avg_invested_pct": 69.7,
+      "passed": true,
+      "fail_reasons": []
+    },
+    "oos": {
+      "net_sharpe": -0.155,
+      "stress_sharpe": -0.277,
+      "net_cagr": -2.08,
+      "max_dd_pct": 20.94,
+      "folds_passed": 2,
+      "fold_sharpes": [
+        -0.16,
+        1.32,
+        -0.98,
+        -0.48,
+        0.25
+      ],
+      "annual_turnover": 12.54,
+      "avg_invested_pct": 52.4
+    },
+    "status": "SURVIVOR",
+    "status_reason": "PASSED_ALL_DISCOVERY_GATES"
+  },
+  {
+    "timestamp": "2027-01-02T01:23:39+00:00",
+    "name": "vol_compression_overnight_breakout_nifty200",
+    "family": "volatility_compression_breakout",
+    "action": "mutate",
+    "parent": "vol_compression_overnight_pullback_nifty200",
+    "hypothesis": "Mutating the parent strategy by replacing the noisy short-term pullback with institutional proximity to 60-day highs (dist_high_60d). Combining volatility compression (low 20d/60d vol), cumulative overnight institutional accumulation, and structural trend proximity filters out choppy drawdowns and improves cross-fold stability while maintaining low turnover.",
+    "param_count": 4,
+    "top_k": 10,
+    "rebalance_days": 10,
+    "use_regime_gate": true,
+    "code": "def score_universe(panel):\n    close = panel['close']\n    vol_20d = panel['vol_20d']\n    vol_60d = panel['vol_60d']\n    ret_60d = panel['ret_60d']\n    rvol_20d = panel['rvol_20d']\n    overnight_ret = panel['overnight_ret']\n    dist_high_60d = panel['dist_high_60d']\n    nifty_gate = panel['nifty_3d_gate']\n\n    # Parameters (Max 4 free numerical parameters)\n    p_compression_weight = 1.0\n    p_overnight_weight = 1.2\n    p_dist_high_weight = 1.0\n    p_rvol_weight = 0.5\n\n    # 1. Volatility compression: low 20d vol relative to 60d vol\n    vol_ratio = vol_20d.div(vol_60d.replace(0, np.nan))\n    compression_score = -vol_ratio\n\n    # 2. Institutional overnight accumulation over 10 days, risk-adjusted\n    cum_overnight = overnight_ret.rolling(window=10).sum()\n    overnight_score = cum_overnight.div(vol_20d.replace(0, np.nan))\n\n    # 3. Proximity to 60-day highs (dist_high_60d is negative distance, closer to 0 is higher)\n    dist_high_score = dist_high_sc = dist_high_60d\n\n    # Rank components cross-sectionally\n    comp_rank = compression_score.rank(axis=1, pct=True)\n    overnight_rank = overnight_score.rank(axis=1, pct=True)\n    dist_high_rank = dist_high_score.rank(axis=1, pct=True)\n    rvol_rank = rvol_20d.rank(axis=1, pct=True)\n\n    # Composite score\n    score = (\n        comp_rank * p_compression_weight +\n        overnight_rank * p_overnight_weight +\n        dist_high_rank * p_dist_high_weight +\n        rvol_rank * p_rvol_weight\n    )\n\n    # Filter out stocks with negative medium-term trend\n    trend_filter = ret_60d > 0\n    score = score.where(trend_filter, 0.0)\n\n    # Regime gate application\n    if nifty_gate is not None:\n        gate_matrix = pd.DataFrame(np.outer(nifty_gate.values, np.ones(close.shape[1])), index=close.index, columns=close.columns)\n        score = score.where(gate_matrix > 0, 0.0)\n\n    return score.fillna(0.0)",
+    "discovery": {
+      "net_sharpe": 1.45,
+      "stress_sharpe": 1.339,
+      "net_cagr": 23.43,
+      "max_dd_pct": 13.46,
+      "folds_passed": 4,
+      "fold_sharpes": [
+        3.38,
+        0.61,
+        -0.56,
+        4.15,
+        1.48
+      ],
+      "annual_turnover": 16.55,
+      "avg_invested_pct": 69.7,
+      "passed": true,
+      "fail_reasons": []
+    },
+    "oos": {
+      "net_sharpe": 0.382,
+      "stress_sharpe": 0.261,
+      "net_cagr": 3.46,
+      "max_dd_pct": 10.03,
+      "folds_passed": 4,
+      "fold_sharpes": [
+        0.44,
+        1.01,
+        0.12,
+        0.96,
+        -0.71
+      ],
+      "annual_turnover": 12.31,
+      "avg_invested_pct": 52.4
+    },
+    "status": "SURVIVOR",
+    "status_reason": "PASSED_ALL_DISCOVERY_GATES"
+  }
+]
