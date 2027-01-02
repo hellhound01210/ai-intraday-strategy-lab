@@ -1,0 +1,33 @@
+name: Audit Survivor
+
+on:
+  workflow_dispatch:
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Download NIFTY 200 5m Parquet Cache
+        run: |
+          mkdir -p /tmp/nse_data
+          curl -fL "https://github.com/hellhound01210/algo-paper-trader/releases/download/nifty200-5m-cache/nifty200_5m_bundle.tar.gz" -o /tmp/nifty200_5m.tar.gz
+          tar -xzf /tmp/nifty200_5m.tar.gz -C /tmp/nse_data
+          rm -f /tmp/nifty200_5m.tar.gz
+
+      - name: Run Forensic Audit
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_ID: ${{ secrets.TELEGRAM_ID }}
+        run: python audit_survivor.py --data-dir /tmp/nse_data
