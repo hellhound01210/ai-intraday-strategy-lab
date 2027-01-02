@@ -49,6 +49,6 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add graveyard.json survivors/ || true
-          git diff --staged --quiet || git commit -m "chore: update panel lab graveyard & survivors"
-          git push
+          [ -f graveyard.json ] && git add graveyard.json
+          [ -d survivors ] && git add survivors/
+          git diff --staged --quiet || (git commit -m "chore: update panel lab graveyard & survivors" && git pull --rebase && git push)
