@@ -6,8 +6,8 @@ from pathlib import Path
 import requests
 
 from ai_researcher import propose_strategy
-from engine import evaluate_strategy, load_universe
-from lookahead_guard import check_lookahead, compile_signal_fn
+from lookahead_guard import check_lookahead, compile_score_fn
+from panel_engine import DISCOVERY_END, evaluate_panel_strategy, load_panel, slice_panel_dates
 
 GRAVEYARD_PATH = Path("graveyard.json")
 SURVIVORS_DIR = Path("survivors")
@@ -27,96 +27,112 @@ def send_telegram(text: str):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--data-dir", required=True)
-    parser.add_argument("--mode", choices=["swing", "intraday"], default="swing")
-    parser.add_argument("--ideas", type=int, default=5)
+    parser.add_argument("--ideas", type=int, default=8)
     parser.add_argument("--max-symbols", type=int, default=200)
     args = parser.parse_args()
 
     graveyard = json.loads(GRAVEYARD_PATH.read_text()) if GRAVEYARD_PATH.exists() else []
-    focus_text = FOCUS_PATH.read_text() if FOCUS_PATH.exists() else "Multi-day 20d/60d breakout with TOD-RVOL."
+    focus_text = FOCUS_PATH.read_text() if FOCUS_PATH.exists() else "Cross-sectional NIFTY 200 multi-day alpha."
 
-    print(f"Loading Parquet universe ({args.mode} mode) from {args.data_dir}...")
-    universe = load_universe(args.data_dir, max_symbols=args.max_symbols)
-    sample_sym = next(iter(universe))
-    sample_df = universe[sample_sym].loc["2021-01-01":"2024-06-30"]
-    print(f"Loaded {len(universe)} symbols with structure features. Guard symbol: {sample_sym}")
+    print(f"Building daily cross-sectional panel (with 09:30 IST fills) from {args.data_dir}...")
+    full_panel = load_panel(args.data_dir, max_symbols=args.max_symbols)
+    disc_panel = slice_panel_dates(full_panel, "2020-01-01", DISCOVERY_END)
+    print(f"Panel ready: {full_panel['close'].shape[0]} trading days x {full_panel['close'].shape[1]} symbols")
 
     run_summary = []
     survivors_found = []
-    hold_unit = "d" if args.mode == "swing" else "b"
 
     for idx in range(1, args.ideas + 1):
-        print(f"\n--- Idea {idx}/{args.ideas} [{args.mode}] ---")
+        valid_count = sum(1 for g in graveyard if "discovery" in g)
+        action = "mutate" if (valid_count >= 2 and idx % 2 == 0) else "explore"
+        print(f"\n--- Idea {idx}/{args.ideas} [{action.upper()}] ---")
+
         try:
-            proposal = propose_strategy(focus_text, graveyard, mode=args.mode)
+            proposal = propose_strategy(focus_text, graveyard, action=action)
         except Exception as e:
             print(f"Gemini error: {e}")
             continue
 
         name = str(proposal.get("name", f"idea_{idx}")).strip()
         code = proposal.get("code", "")
-        sl_atr = float(proposal.get("sl_atr", 1.5))
-        tp_atr = float(proposal.get("tp_atr", 3.0))
+        top_k = int(proposal.get("top_k", 10))
+        reb_days = int(proposal.get("rebalance_days", 5))
+        use_gate = bool(proposal.get("use_regime_gate", True))
 
         entry = {
             "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            "mode": args.mode,
             "name": name,
             "family": proposal.get("family", "unknown"),
+            "action": action,
+            "parent": proposal.get("parent"),
             "hypothesis": proposal.get("hypothesis", ""),
             "param_count": proposal.get("param_count", 0),
-            "sl_atr": sl_atr,
-            "tp_atr": tp_atr,
+            "top_k": top_k,
+            "rebalance_days": reb_days,
+            "use_regime_gate": use_gate,
+            "code": code,
         }
 
         try:
-            fn = compile_signal_fn(code)
-            ok_la, la_msg = check_lookahead(fn, sample_df)
+            fn = compile_score_fn(code)
+            ok_la, la_msg = check_lookahead(fn, disc_panel)
             if not ok_la:
                 entry["status"] = "REJECTED_GUARD"
                 entry["status_reason"] = la_msg
+                entry.pop("code", None)
                 graveyard.append(entry)
                 GRAVEYARD_PATH.write_text(json.dumps(graveyard, indent=2))
                 run_summary.append(f"X {name}: {la_msg}")
                 continue
 
-            disc = evaluate_strategy(fn, universe, mode=args.mode, split="discovery", sl_atr=sl_atr, tp_atr=tp_atr)
+            disc = evaluate_panel_strategy(
+                fn, full_panel, split="discovery",
+                top_k=top_k, rebalance_days=reb_days, use_regime_gate=use_gate,
+            )
             entry["discovery"] = disc
 
             if disc["passed"]:
-                oos = evaluate_strategy(fn, universe, mode=args.mode, split="oos", sl_atr=sl_atr, tp_atr=tp_atr)
+                oos = evaluate_panel_strategy(
+                    fn, full_panel, split="oos",
+                    top_k=top_k, rebalance_days=reb_days, use_regime_gate=use_gate,
+                )
                 entry["oos"] = oos
                 entry["status"] = "SURVIVOR"
                 entry["status_reason"] = "PASSED_ALL_DISCOVERY_GATES"
                 SURVIVORS_DIR.mkdir(exist_ok=True)
                 header = (
-                    f"# Mode: {args.mode} | Name: {name}\n# Hypothesis: {entry['hypothesis']}\n"
-                    f"# SL_ATR: {sl_atr} | TP_ATR: {tp_atr}\n"
+                    f"# Name: {name} | TopK: {top_k} | Reb: {reb_days}d | RegimeGate: {use_gate}\n"
+                    f"# Hypothesis: {entry['hypothesis']}\n"
                     f"# Discovery: {disc}\n# Sealed OOS: {oos}\n\n"
                     "import numpy as np\nimport pandas as pd\n\n"
                 )
-                (SURVIVORS_DIR / f"{args.mode}_{name}.py").write_text(header + code + "\n")
+                (SURVIVORS_DIR / f"{name}.py").write_text(header + code + "\n")
                 survivors_found.append(entry)
                 run_summary.append(
-                    f"SURVIVOR {name} | Disc PF {disc['net_pf']} (Stress {disc['stress_pf']}) | OOS PF {oos['net_pf']}"
+                    f"SURVIVOR {name} | Disc Sh {disc['net_sharpe']} (Str {disc['stress_sharpe']}, CAGR {disc['net_cagr']}%) "
+                    f"| OOS Sh {oos['net_sharpe']} (CAGR {oos['net_cagr']}%)"
                 )
             else:
                 entry["status"] = "FAILED_GATES"
                 entry["status_reason"] = "; ".join(disc["fail_reasons"])
+                # Keep code only for top performers to keep graveyard compact
+                if disc["stress_sharpe"] < 0.75:
+                    entry.pop("code", None)
                 run_summary.append(
-                    f"- {name}: PF {disc['net_pf']}, Stress {disc['stress_pf']}, "
-                    f"Hold {disc['avg_hold']}{hold_unit}, T/yr {disc['trades_per_year']}, Folds {disc['folds_passed']}/5"
+                    f"- {name} [{action[0].upper()}]: Sh {disc['net_sharpe']} (Str {disc['stress_sharpe']}), "
+                    f"CAGR {disc['net_cagr']}%, DD {disc['max_dd_pct']}%, Folds {disc['folds_passed']}/5"
                 )
         except Exception as e:
             entry["status"] = "RUNTIME_ERROR"
             entry["status_reason"] = str(e)
+            entry.pop("code", None)
             run_summary.append(f"ERR {name}: {e}")
 
         graveyard.append(entry)
         GRAVEYARD_PATH.write_text(json.dumps(graveyard, indent=2))
 
     msg = (
-        f"AI Strategy Lab [{args.mode.upper()}] ({len(run_summary)} tested, {len(survivors_found)} survivors)\n"
+        f"Cross-Sectional Panel Lab ({len(run_summary)} tested, {len(survivors_found)} survivors)\n"
         + "\n".join(run_summary)
     )
     print("\n" + msg)
